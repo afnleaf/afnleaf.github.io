@@ -7504,6 +7504,244 @@ function loadGame(pbp, shiftJson, shiftError) {
   setTide(tideSeries(game), advantageIntervals(game), teams.map((t) => t.color));
 }
 
+// public/loader.js
+var SLOW_MS = 2000;
+var GIVE_UP_MS = 20000;
+var PROBE_MS = 3000;
+var HEADERS = { "X-Histos-App": "hokej" };
+var style4 = document.createElement("style");
+style4.textContent = `
+  .loader { --ld-fg: #111; --ld-dim: #6b7280; --ld-line: #d1d5db;
+    display: flex; flex-direction: column; align-items: center; gap: 14px;
+    box-sizing: border-box; width: min(320px, 100%); margin: 0 auto;
+    padding: 24px 0; color: var(--ld-fg);
+    font: 15px/1.35 'Atkinson Hyperlegible Next', sans-serif; }
+  .loader.on-dark { --ld-fg: #fff; --ld-dim: rgba(255, 255, 255, 0.68);
+    --ld-line: rgba(255, 255, 255, 0.35); }
+  /* A stored game loads in about 150 ms; showing the view for less would
+     look like a flicker. */
+  .loader { animation: ld-in 0.15s 0.15s backwards; }
+  @keyframes ld-in { from { opacity: 0; } }
+  .loader .rink { position: relative; width: 200px; height: 200px; }
+  .loader .rink > svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .loader .rink img { position: absolute; top: 67px; width: 66px; height: 66px;
+    object-fit: contain; }
+  .loader .rink img.away { left: 20px; }
+  .loader .rink img.home { right: 20px; }
+  .loader .track, .loader .track svg { position: absolute; inset: 0;
+    width: 100%; height: 100%; }
+  .loader .ring { stroke: #b4c0ca; }
+  .loader .marks { stroke: #b4c0ca; }
+  .loader .marks .dot { fill: #b4c0ca; stroke: none; }
+  .loader .fill { stroke-dasharray: 1 1; stroke-dashoffset: 1;
+    transition: stroke-dashoffset 0.25s linear; }
+  /* HTML elements, because only those keep turning on the compositor while
+     the game is built on the main thread. */
+  .loader .orbit { position: absolute; inset: 16px; }
+  .loader .tail { position: absolute; inset: -6px; border-radius: 50%;
+    background: conic-gradient(transparent 62%, #5b6672);
+    -webkit-mask: radial-gradient(closest-side, transparent 93%, #000 94%);
+    mask: radial-gradient(closest-side, transparent 93%, #000 94%); }
+  .loader .puck { position: absolute; left: 50%; top: -9px;
+    width: 22px; height: 22px; margin-left: -11px; border-radius: 50%;
+    box-sizing: border-box; background: #16181c; border: 2px solid #3f444d;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.45); }
+  .loader.waiting .orbit { animation: ld-orbit 1s linear infinite; }
+  .loader:not(.waiting) .tail, .loader.failed .tail { display: none; }
+  .loader.receiving .orbit { transition: transform 0.25s linear; }
+  /* shows that a stalled download is still alive */
+  .loader.receiving .puck { animation: ld-beat 0.8s ease-in-out infinite alternate; }
+  .loader.drawing .fill { transition: none; }
+  .loader.drawing .marks { stroke: #d3202f; }
+  .loader.drawing .marks .dot { fill: #d3202f; }
+  .loader.drawing .puck { translate: 0 82px; animation: ld-drop 0.15s ease-in; }
+  .loader.failed .ring { stroke-dasharray: 9 9; }
+  .loader.failed .orbit, .loader.failed .puck { animation-play-state: paused; }
+  @keyframes ld-orbit { to { transform: rotate(1turn); } }
+  @keyframes ld-beat { to { scale: 1.3; } }
+  @keyframes ld-drop { from { translate: 0 0; } }
+  .loader .note { min-height: 2.7em; text-align: center; }
+  .loader .actions { display: flex; gap: 10px; }
+  /* Keeps its space, so the view does not move when the buttons appear. */
+  .loader .actions { min-height: 40px; }
+  .loader .actions[hidden] { visibility: hidden; }
+  .loader .actions button { min-height: 40px; padding: 6px 16px; font: inherit;
+    font-weight: 600; cursor: pointer; border-radius: 6px; color: var(--ld-fg);
+    background: none; border: 1px solid var(--ld-line); }
+  @media (prefers-reduced-motion: reduce) {
+    .loader, .loader .orbit, .loader .puck { animation: none !important; }
+    .loader .orbit, .loader .fill { transition: none !important; } }
+`;
+document.head.appendChild(style4);
+var RINK = `<svg viewBox="-100 -100 200 200" fill="none" stroke-width="3">
+  <circle r="99" fill="#eef5fa"/>
+  <circle class="ring" r="84" stroke-width="4"/>
+  <g class="marks"><path d="M-7-85v-11M7-85v-11M-7 85v11M7 85v11"/>
+  <circle class="dot" r="8"/>
+  <path d="M-10-28v12h-10M10-28v12h10M-10 28v-12h-10M10 28v-12h10"/></g></svg>
+  <div class="track"><svg viewBox="-100 -100 200 200" fill="none">
+  <path class="fill" pathLength="1" stroke="#d3202f" stroke-width="6"
+    d="M0-84a84 84 0 0 1 0 168a84 84 0 0 1 0-168"/></svg>
+  <div class="orbit"><div class="tail"></div><div class="puck"></div></div></div>`;
+
+class LoadError extends Error {
+}
+var HTTP_REASON = {
+  400: "This game number is not valid.",
+  404: "The hokej server has no such page.",
+  429: "Too many requests from your connection. Wait a minute, then try again.",
+  502: "The hokej server works, but the NHL did not send the data.",
+  503: "The hokej server is busy. Try again in a few seconds."
+};
+async function relayAnswers() {
+  try {
+    const r = await fetch(RELAY_BASE + "/v1/game/0", {
+      headers: HEADERS,
+      cache: "no-store",
+      signal: AbortSignal.timeout(PROBE_MS)
+    });
+    return r.status === 400;
+  } catch {
+    return false;
+  }
+}
+function frame() {
+  return new Promise((done) => {
+    requestAnimationFrame(() => done());
+    setTimeout(done, 100);
+  });
+}
+var STAGES = ["waiting", "receiving", "drawing"];
+function createLoader({ title, teams, dark, size, onRetry, onBack }) {
+  const root = document.createElement("div");
+  root.className = "loader" + (dark ? " on-dark" : "");
+  root.innerHTML = `<div class="rink" role="img">${RINK}</div>
+      <div class="note" role="status"></div>
+      <div class="actions" hidden></div>`;
+  const track = root.querySelector(".track");
+  const orbit = root.querySelector(".orbit");
+  const fill = root.querySelector(".fill");
+  const note = root.querySelector(".note");
+  const actions = root.querySelector(".actions");
+  root.querySelector(".rink").setAttribute("aria-label", title);
+  teams?.forEach((t, i) => {
+    if (!t.logo)
+      return;
+    const img = document.createElement("img");
+    img.className = i ? "home" : "away";
+    img.alt = "";
+    img.src = t.logo;
+    root.querySelector(".rink").append(img);
+  });
+  let step = -1;
+  let bytes = 0;
+  let cause = "";
+  let timer = 0;
+  let stopped = false;
+  function button(text, onClick) {
+    const b = document.createElement("button");
+    b.textContent = text;
+    b.addEventListener("click", onClick);
+    return b;
+  }
+  function showProgress(part) {
+    orbit.style.transform = `rotate(${part}turn)`;
+    fill.style.strokeDashoffset = 1 - part;
+  }
+  async function explainSlow() {
+    const slowStep = step;
+    if (onBack) {
+      actions.replaceChildren(button("Back to games", onBack));
+      actions.hidden = false;
+    }
+    if (!navigator.onLine) {
+      note.textContent = "Your device is offline.";
+    } else if (step === 0) {
+      const up = await relayAnswers();
+      if (step !== slowStep || stopped)
+        return;
+      cause = up ? "The hokej server works, but the NHL did not reply." : "The hokej server does not answer. It is down, or your " + "connection has a problem.";
+      if (!up)
+        note.textContent = cause;
+    }
+  }
+  function stop() {
+    stopped = true;
+    clearTimeout(timer);
+  }
+  function next() {
+    if (step === 0) {
+      const turn = orbit.getAnimations()[0]?.effect.getComputedTiming().progress ?? 0;
+      track.style.rotate = `${turn}turn`;
+    }
+    if (step >= 0)
+      root.classList.remove(STAGES[step]);
+    step += 1;
+    root.classList.add(STAGES[step]);
+    if (step === 2)
+      showProgress(1);
+    note.textContent = "";
+    actions.hidden = true;
+    clearTimeout(timer);
+    if (!stopped)
+      timer = setTimeout(explainSlow, SLOW_MS);
+  }
+  return {
+    root,
+    stop,
+    async fetchJSON(path) {
+      next();
+      const signal = AbortSignal.timeout(GIVE_UP_MS);
+      try {
+        const r = await fetch(RELAY_BASE + path, { headers: HEADERS, signal });
+        if (!r.ok) {
+          throw new LoadError(HTTP_REASON[r.status] ?? `The hokej server failed (HTTP ${r.status}).`);
+        }
+        next();
+        const chunks = [];
+        const reader = r.body.getReader();
+        for (;; ) {
+          const { done, value } = await reader.read();
+          if (done)
+            break;
+          chunks.push(value);
+          bytes += value.length;
+          showProgress(Math.min(bytes / size, 0.95));
+        }
+        return JSON.parse(await new Blob(chunks).text());
+      } catch (e) {
+        if (e instanceof LoadError)
+          throw e;
+        if (e instanceof SyntaxError) {
+          throw new LoadError("The hokej server sent damaged data.");
+        }
+        if (!navigator.onLine)
+          throw new LoadError("Your device is offline.");
+        if (signal.aborted) {
+          throw new LoadError(step === 0 ? `No reply after ${GIVE_UP_MS / 1000} seconds. ${cause}` : `The download did not finish in ${GIVE_UP_MS / 1000} seconds.`);
+        }
+        throw new LoadError(step === 0 ? "The hokej server cannot be reached. It is down, or your " + "connection has a problem." : "The connection broke during the download.");
+      }
+    },
+    async draw(work) {
+      next();
+      await frame();
+      work();
+      await frame();
+      await frame();
+    },
+    fail(reason) {
+      stop();
+      root.classList.add("failed");
+      note.textContent = reason;
+      actions.replaceChildren(button("Try again", onRetry));
+      if (onBack)
+        actions.append(button("Back to games", onBack));
+      actions.hidden = false;
+    }
+  };
+}
+
 // public/app.js
 var GAME_ID_RE = /^(20090[2-9]|20[1-9]\d{3})\d{4}$/;
 var DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -7596,10 +7834,10 @@ var FIRST_DAY = "2009-10-01";
         .game-card img { width: 32px; height: 32px; }
         .game-card .abbrev { font-size: 17px; }
       }
-      #visualizer-status { position: fixed; top: 50%; left: 50%;
-        transform: translate(-50%, -50%); z-index: 1100; padding: 14px 20px;
-        background: rgba(20, 20, 20, 0.9); color: #eee; border-radius: 8px;
-        font: 16px 'Atkinson Hyperlegible Next', sans-serif; }
+      #visualizer-status { position: fixed; inset: 0; z-index: 1100;
+        display: grid; align-items: center; overflow: auto; padding: 0 20px;
+        background: rgba(12, 18, 26, 0.9); }
+      #visualizer-status[hidden] { display: none; }
     `;
   document.head.appendChild(style);
   const page = document.createElement("div");
@@ -7619,6 +7857,7 @@ var FIRST_DAY = "2009-10-01";
   document.body.appendChild(page);
   const vizStatus = document.createElement("div");
   vizStatus.id = "visualizer-status";
+  vizStatus.hidden = true;
   document.body.append(vizStatus);
   const list = page.querySelector("#game-list");
   const dayLabel = page.querySelector("#day-label");
@@ -7636,16 +7875,18 @@ var FIRST_DAY = "2009-10-01";
     d.setUTCDate(d.getUTCDate() + days);
     return d.toISOString().slice(0, 10);
   }
-  async function fetchJSON(path) {
-    let r;
-    try {
-      r = await fetch(RELAY_BASE + path, { headers: { "X-Histos-App": "hokej" } });
-    } catch (e) {
-      throw new Error("Relay unreachable at " + RELAY_BASE);
-    }
-    if (!r.ok)
-      throw new Error(`Relay returned HTTP ${r.status}`);
-    return r.json();
+  let loader = null;
+  function startLoader(host, options) {
+    loader?.stop();
+    loader = createLoader(options);
+    host.replaceChildren(loader.root);
+    return loader;
+  }
+  function failureText(e) {
+    if (e instanceof LoadError)
+      return e.message;
+    console.error(e);
+    return "The data arrived, but this page could not show it: " + e.message;
   }
   function message(text) {
     const m = document.createElement("div");
@@ -7727,12 +7968,20 @@ var FIRST_DAY = "2009-10-01";
     }
     return card;
   }
+  function limitDays() {
+    if (!lastDay)
+      return;
+    dayInput.max = lastDay;
+    page.querySelector("#next-day").disabled = shownDate >= lastDay;
+  }
   async function showList(date) {
     page.hidden = false;
     setStatsInGame(false);
     pause();
     backButton.hidden = true;
     vizStatus.hidden = true;
+    const seq = ++requestSeq;
+    loader?.stop();
     if (date < FIRST_DAY)
       date = FIRST_DAY;
     if (lastDay && date > lastDay)
@@ -7741,10 +7990,8 @@ var FIRST_DAY = "2009-10-01";
       return;
     shownDate = date;
     dayInput.value = date;
-    if (lastDay)
-      dayInput.max = lastDay;
     page.querySelector("#prev-day").disabled = date <= FIRST_DAY;
-    page.querySelector("#next-day").disabled = !!lastDay && date >= lastDay;
+    limitDays();
     dayLabel.textContent = new Date(date + "T12:00:00Z").toLocaleDateString([], {
       weekday: "short",
       month: "short",
@@ -7752,24 +7999,30 @@ var FIRST_DAY = "2009-10-01";
       year: "numeric",
       timeZone: "UTC"
     });
-    const seq = ++requestSeq;
-    message("Loading games...");
+    const ld = startLoader(list, {
+      title: "Loading games",
+      size: 95000,
+      onRetry: () => showList(date)
+    });
     try {
-      const s = await fetchJSON(`/v1/schedule/${date}`);
+      const s = await ld.fetchJSON(`/v1/schedule/${date}`);
       if (seq !== requestSeq)
         return;
       const day = (s.gameWeek || []).find((d) => d.date === date);
       const games = day ? day.games : [];
+      ld.stop();
       if (!games.length) {
         message("No games on this day.");
         return;
       }
+      for (const g of games)
+        listedGames.set(String(g.id), g);
       list.replaceChildren(...games.map(gameCard));
     } catch (e) {
       if (seq !== requestSeq)
         return;
       shownDate = null;
-      message("Could not load games: " + e.message);
+      ld.fail(failureText(e));
     }
   }
   async function showGame(id) {
@@ -7777,14 +8030,29 @@ var FIRST_DAY = "2009-10-01";
     setStatsInGame(true);
     backButton.hidden = false;
     vizStatus.hidden = false;
-    vizStatus.textContent = `Loading game ${id}...`;
+    const g = listedGames.get(id);
+    const teams = g && [g.awayTeam, g.homeTeam].map((t) => ({
+      abbrev: t.abbrev,
+      logo: logoUrl(t.logo ?? t.darkLogo)
+    }));
+    const ld = startLoader(vizStatus, {
+      title: teams ? teams.map((t) => t.abbrev).join(" @ ") : "Loading game",
+      teams,
+      dark: true,
+      size: 400000,
+      onRetry: () => showGame(id),
+      onBack: () => backButton.click()
+    });
     const seq = ++requestSeq;
     gameLoaded = true;
     try {
-      const { pbp, shifts } = await fetchJSON(`/v1/game/${id}`);
+      const { pbp, shifts } = await ld.fetchJSON(`/v1/game/${id}`);
       if (seq !== requestSeq)
         return;
-      loadGame(pbp, shifts, "");
+      await ld.draw(() => loadGame(pbp, shifts, shifts ? "" : "the NHL did not send it"));
+      if (seq !== requestSeq)
+        return;
+      ld.stop();
       document.title = `${pbp.awayTeam.abbrev} @ ${pbp.homeTeam.abbrev} - hokej`;
       vizStatus.hidden = true;
       if (pbp.gameDate)
@@ -7792,12 +8060,13 @@ var FIRST_DAY = "2009-10-01";
     } catch (e) {
       if (seq !== requestSeq)
         return;
-      vizStatus.textContent = `Could not load game ${id}: ${e.message}`;
+      ld.fail(failureText(e));
     }
   }
   let shownDateForBack = null;
   let gameLoaded = false;
   let lastDay = null;
+  const listedGames = new Map;
   function route() {
     const params = new URLSearchParams(location.hash.slice(1));
     const game = params.get("game");
@@ -7859,9 +8128,15 @@ var FIRST_DAY = "2009-10-01";
     document.body.classList.add("arena");
     page.hidden = true;
   }
-  fetchJSON(`/v1/schedule/${localToday()}`).then((s) => {
+  route();
+  fetch(`${RELAY_BASE}/v1/schedule/${localToday()}`, { headers: { "X-Histos-App": "hokej" } }).then((r) => r.json()).then((s) => {
     lastDay = s.playoffEndDate || null;
-  }, () => {}).finally(route);
+    if (!shownDate)
+      return;
+    limitDays();
+    if (!page.hidden && lastDay && shownDate > lastDay)
+      showList(lastDay);
+  }).catch((e) => console.warn("season end date not loaded:", e));
 })();
 </script>
 
